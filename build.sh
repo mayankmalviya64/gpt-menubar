@@ -10,7 +10,7 @@ mkdir -p "$APP/Contents/MacOS"
 
 # Compile the single Swift file into the app's executable.
 swiftc -swift-version 5 -O main.swift -o "$APP/Contents/MacOS/GPTMenubar" \
-  -framework Cocoa -framework WebKit -framework ServiceManagement -framework PDFKit
+  -framework Cocoa -framework WebKit -framework ServiceManagement -framework PDFKit -framework EventKit
 
 # The Messages look (iMessage-style restyle of the ChatGPT page) is a separate script file.
 mkdir -p "$APP/Contents/Resources"
@@ -30,7 +30,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>GPT Menubar reads the page open in Safari, Chrome or Edge, the PDF open in Preview, or the song playing in Spotify, so ChatGPT can use it as context. You can turn this off any time from the menu bar icon's right-click menu.</string>
+  <key>NSAppleEventsUsageDescription</key><string>GPT Menubar reads the page open in Safari, Chrome or Edge, the PDF open in Preview, the note selected in Notes, or the song playing in Spotify, so ChatGPT can use it as context. You can turn this off any time from the menu bar icon's right-click menu.</string>
+  <!-- Calendar and Reminders are read through EventKit (today + next 7 days), only when that app is in front. -->
+  <key>NSCalendarsFullAccessUsageDescription</key><string>GPT Menubar shares your events for today and the next 7 days with ChatGPT when Calendar is the app in front and you open GPT Menubar. You can turn this off from the menu bar icon's right-click menu.</string>
+  <key>NSCalendarsUsageDescription</key><string>GPT Menubar shares your events for today and the next 7 days with ChatGPT when Calendar is the app in front and you open GPT Menubar.</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>GPT Menubar shares your open reminders (overdue or due in the next 7 days) with ChatGPT when Reminders is the app in front and you open GPT Menubar. You can turn this off from the menu bar icon's right-click menu.</string>
+  <key>NSRemindersUsageDescription</key><string>GPT Menubar shares your open reminders (overdue or due in the next 7 days) with ChatGPT when Reminders is the app in front and you open GPT Menubar.</string>
   <key>NSMicrophoneUsageDescription</key><string>ChatGPT voice mode uses the microphone.</string>
   <key>NSServices</key>
   <array><dict>
@@ -40,7 +45,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>NSStringPboardType</string></array>
     <!-- Only offered in these apps (Spotify has no text to select) -->
     <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key>
-      <array><string>com.apple.Safari</string><string>com.google.Chrome</string><string>com.microsoft.edgemac</string><string>com.apple.Preview</string></array>
+      <array><string>com.apple.Safari</string><string>com.google.Chrome</string><string>com.microsoft.edgemac</string><string>com.apple.Preview</string>
+        <string>com.apple.Notes</string><string>com.openai.chat</string><string>com.openai.codex</string><string>com.anthropic.claudefordesktop</string></array>
     </dict>
   </dict></array>
 </dict></plist>

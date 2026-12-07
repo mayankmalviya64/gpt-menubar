@@ -22,14 +22,19 @@ reading or listening to. (Formerly called "ChatGPT Bar"; settings carry over aut
   - the song playing in **Spotify** (track, artist, album, position, link),
   - the song playing on **YouTube Music** (music.youtube.com in Safari, Chrome or Edge: track, artist / album,
     position, and the lyrics if the Lyrics tab has them),
+  - the note selected in **Notes** (title + text),
+  - your **Calendar** events for today + the next 7 days,
+  - your open **Reminders**, overdue or due in the next 7 days (just the list selected in the sidebar,
+    including undated ones, when one of your own lists is selected; otherwise all lists),
+  - the conversation open in the **ChatGPT** or **Claude** desktop app (the visible chat, without the sidebar),
 
   and puts it into the message box.
   - **📄 page icon** (header): filled when the current page / song has been read into the
     message box. Click it to add the page.
   - **Ⓐ Auto**: adds the page each time you open the window on a new page or song.
-  - **Ask about a selection**: select text in Safari, Chrome, Edge or Preview → right-click → **Ask ChatGPT**
+  - **Ask about a selection**: select text in Safari, Chrome, Edge, Preview, Notes, or the ChatGPT / Claude app → right-click → **Ask ChatGPT**
     (under Services if macOS groups it there). The selection is sent with the whole page/PDF as
-    background, and the cursor waits for your question. ⌥Space with text selected in a browser does the same.
+    background, and the cursor waits for your question. ⌥Space with text selected in a browser, Notes or a chat app does the same.
   - Turn all reading off, or untick single apps, from the menu bar icon's right-click menu
     (*Read Pages from Apps*).
 
@@ -45,6 +50,8 @@ reading or listening to. (Formerly called "ChatGPT Bar"; settings carry over aut
   *Always Start in Temporary Chat*.
 - **Hidden details**: emails, phone numbers, card numbers, 12-digit ID numbers and link tokens (`?…`) are
   masked in page text before it is inserted. Your own selected text is sent as-is.
+- **Personal apps** (Notes, Calendar, Reminders, ChatGPT, Claude) are only read when their window is on screen or
+  you used them last, never just because they're running. The same right-click menu ticks switch each one off.
 - Spotify only shares the song details (no private-session detection is possible through Spotify's AppleScript).
 - All of these can be switched in the right-click menu.
 
@@ -67,8 +74,11 @@ It has no Dock icon; look for the speech-bubble icon in the menu bar (top-right)
 
 ## One-time setup
 
-- Click **Allow** when macOS asks whether GPT Menubar may control Safari / Chrome / Edge / Preview / Spotify
+- Click **Allow** when macOS asks whether GPT Menubar may control Safari / Chrome / Edge / Preview / Spotify / Notes
   (or System Settings → Privacy & Security → Automation).
+- Calendar / Reminders: click **Allow** on the macOS prompt the first time (or Privacy & Security → Calendars / Reminders).
+- ChatGPT / Claude apps: need the **Accessibility** permission (Privacy & Security → Accessibility). Their text
+  appears a moment after you switch to them; if the first try is empty, click into the window and try again.
 - For web page **text** (not just title + link), including YouTube Music:
   - Safari: Settings → Advanced → "Show features for web developers", then Develop → "Allow JavaScript from Apple Events".
   - Chrome / Edge: View → Developer → "Allow JavaScript from Apple Events".

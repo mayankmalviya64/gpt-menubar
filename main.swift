@@ -1,7 +1,8 @@
 // GPT Menubar (formerly "ChatGPT Bar") — a tiny menu bar app that shows chatgpt.com
 // in a floating window (toggle with ⌥Space or the menu bar icon)
 // and can pull in what you are looking at: a web page in Safari / Chrome / Edge,
-// a PDF in Preview, or the song playing in Spotify or YouTube Music.
+// a PDF in Preview, the song playing in Spotify or YouTube Music, the note open in Notes,
+// your Calendar / Reminders for the week, or the chat open in the ChatGPT or Claude apps.
 //
 // Build:  ./build.sh      (no Xcode project, no paid developer account needed)
 
@@ -9,6 +10,7 @@ import Cocoa
 import WebKit
 import ServiceManagement
 import PDFKit        // reads the text of PDFs open in Preview
+import EventKit      // reads Calendar events and Reminders (Apple's own calendar database)
 import Carbon          // for the system-wide ⌥Space keyboard shortcut
 
 // MARK: - App name
@@ -43,7 +45,7 @@ func migrateFromOldName() {
 
 /// Small wrapper around UserDefaults so settings survive app restarts.
 enum Settings {
-    /// Privacy master switch. When false the app never looks at Safari / Chrome / Edge / Preview / Spotify at all.
+    /// Privacy master switch. When false the app never looks at any app (browsers, Preview, Spotify, Notes, Calendar, Reminders, ChatGPT, Claude).
     static var readingEnabled: Bool {
         get { UserDefaults.standard.object(forKey: "readingEnabled") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "readingEnabled") }
@@ -116,9 +118,25 @@ let knownBrowsers: [String: (appName: String, kind: String)] = [
     "com.microsoft.edgemac": ("Microsoft Edge", "chromium"),
     "com.apple.Preview":     ("Preview", "preview"),     // PDFs: text is read straight from the file
     "com.spotify.client":    ("Spotify", "spotify"),     // the song that is playing
+    "com.apple.Notes":       ("Notes", "notes"),         // the note selected in Notes (AppleScript)
+    "com.apple.reminders":   ("Reminders", "reminders"), // open reminders, today + next 7 days (EventKit)
+    "com.apple.iCal":        ("Calendar", "calendar"),   // events, today + next 7 days (EventKit)
+    // ChatGPT and Claude desktop apps have no AppleScript, so their window text is read
+    // through macOS Accessibility. (Newer ChatGPT app builds use the "com.openai.codex" ID.)
+    "com.openai.chat":       ("ChatGPT", "chatapp"),
+    "com.openai.codex":      ("ChatGPT", "chatapp"),
+    "com.anthropic.claudefordesktop": ("Claude", "chatapp"),
 ]
 /// Order used in menus.
-let knownAppOrder = ["com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac", "com.apple.Preview", "com.spotify.client"]
+let knownAppOrder = ["com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac", "com.apple.Preview", "com.spotify.client",
+                     "com.apple.Notes", "com.apple.reminders", "com.apple.iCal", "com.openai.chat", "com.openai.codex", "com.anthropic.claudefordesktop"]
+
+/// Apps that hold personal info (notes, plans, chats). They are only read when their window is
+/// on screen or you used them last — never just because they happen to be running.
+let personalKinds: Set<String> = ["notes", "reminders", "calendar", "chatapp"]
+
+/// Context from these apps has an "app:" address instead of a web link or file path.
+func isAppContext(_ url: String) -> Bool { url.hasPrefix("app:") }
 
 /// YouTube Music runs as a website (music.youtube.com) inside Safari, Chrome or Edge.
 func isYouTubeMusic(_ urlString: String) -> Bool {
@@ -183,7 +201,7 @@ func privateWindowCheck(bundleID: String) -> Shield {
         let title = (titleRef as? String) ?? ""
         return title.contains("Private Browsing") ? .privateWindow : .none
     default:
-        return .none     // Preview has no private mode; Spotify only shares the song name
+        return .none     // Preview, Spotify, Notes, Calendar, Reminders and the chat apps have no private windows
     }
 }
 
@@ -406,7 +424,9 @@ func findPage(lastUsed: String?, includeText: Bool) -> PageContext? {
     guard Settings.readingEnabled else { return nil }          // privacy switch is off
     var candidates = browsersFrontToBack()
     if let last = lastUsed, !candidates.contains(last) { candidates.append(last) }
-    for id in knownBrowsers.keys where !candidates.contains(id) { candidates.append(id) }
+    // Any other running browser / Preview / Spotify as a last resort — but never a personal app
+    // (Notes, Calendar, …) that isn't on screen and wasn't used last.
+    for (id, info) in knownBrowsers where !candidates.contains(id) && !personalKinds.contains(info.kind) { candidates.append(id) }
     for id in candidates where Settings.isAppAllowed(id) {
         if let ctx = readPage(bundleID: id, includeText: includeText) { return ctx }
     }
@@ -427,6 +447,17 @@ func readPage(bundleID: String, includeText: Bool, wholePage: Bool = false) -> P
     }
     if browser.kind == "spotify" {
         var ctx = readSpotify()
+        ctx?.bundleID = bundleID
+        return ctx
+    }
+    if personalKinds.contains(browser.kind) {
+        var ctx: PageContext?
+        switch browser.kind {
+        case "notes":     ctx = readNotes(includeText: includeText)
+        case "calendar":  ctx = readCalendar(includeText: includeText)
+        case "reminders": ctx = readReminders(includeText: includeText)
+        default:          ctx = readChatApp(bundleID: bundleID, appName: app, includeText: includeText)
+        }
         ctx?.bundleID = bundleID
         return ctx
     }
@@ -486,6 +517,10 @@ func readPage(bundleID: String, includeText: Bool, wholePage: Bool = false) -> P
 /// The text currently selected in Safari / Chrome / Edge ("" if none or not allowed).
 /// (Preview selections arrive through the right-click "Ask ChatGPT" service instead.)
 func readSelection(bundleID: String) -> String {
+    // Notes and the ChatGPT / Claude apps: ask macOS Accessibility for the selected text.
+    if let kind = knownBrowsers[bundleID]?.kind, kind == "notes" || kind == "chatapp" {
+        return axSelectedText(bundleID: bundleID)
+    }
     guard let browser = knownBrowsers[bundleID], browser.kind == "safari" || browser.kind == "chromium" else { return "" }
     guard privateWindowCheck(bundleID: bundleID) == .none else { return "" }   // never peek into private windows
     let tab = browser.kind == "safari" ? "current tab of front window" : "active tab of front window"
@@ -573,6 +608,271 @@ func readSpotify() -> PageContext? {
     var ctx = PageContext(browserName: "Spotify", title: "\(name) — \(artist)", url: link, text: text, error: nil)
     ctx.musicService = "Spotify"
     return ctx
+}
+
+// MARK: - Notes, Calendar, Reminders, and the ChatGPT / Claude apps
+
+/// Waits up to `seconds` for `done()` to become true, while still letting macOS deliver
+/// callbacks (EventKit answers and the chat apps building their Accessibility text).
+func waitBriefly(_ seconds: Double, until done: () -> Bool) {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !done() && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+}
+
+/// Notes: the note selected in the Notes app (its title and plain text).
+func readNotes(includeText: Bool) -> PageContext? {
+    // Plain text is only fetched when needed; it can be long.
+    let textPart = includeText ? " & linefeed & (plaintext of n)" : ""
+    let info = runAppleScript("""
+    tell application "Notes"
+        set s to selection
+        if (count of s) = 0 then return ""
+        set n to item 1 of s
+        return (id of n) & linefeed & (name of n)\(textPart)
+    end tell
+    """)
+    if let error = info.error { lastReadError = "Notes: \(error)" }
+    guard let raw = info.result, !raw.isEmpty else {
+        if info.error == nil { lastReadError = "Notes: no note selected" }
+        return nil
+    }
+    // Line 1 = note ID, line 2 = title, the rest = the note's text.
+    var lines = raw.components(separatedBy: "\n")
+    let noteID = lines.removeFirst()
+    let title = lines.isEmpty ? "" : lines.removeFirst()
+    var ctx = PageContext(browserName: "Notes", title: title, url: "app:notes:" + noteID, text: nil, error: nil)
+    if includeText {
+        let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if body.isEmpty { ctx.error = "The note is empty or locked" } else { ctx.text = body }
+    }
+    return ctx
+}
+
+/// One shared connection to Apple's calendar database (used for both Calendar and Reminders).
+let eventStore = EKEventStore()
+
+/// Just checks (never asks): may we read events / reminders?
+func calendarAccessGranted(_ type: EKEntityType) -> Bool {
+    let status = EKEventStore.authorizationStatus(for: type)
+    if #available(macOS 14.0, *) { return status == .fullAccess }
+    return status == .authorized
+}
+
+/// True when we may read this kind of data (events or reminders). If macOS hasn't asked yet,
+/// this shows the permission prompt and returns false — try again after clicking Allow.
+func hasCalendarAccess(_ type: EKEntityType, appName: String) -> Bool {
+    if calendarAccessGranted(type) { return true }
+    let status = EKEventStore.authorizationStatus(for: type)
+    let pane = type == .event ? "Calendars" : "Reminders"
+    if status == .notDetermined {
+        // Ask macOS (shows its permission prompt). The answer arrives later.
+        if #available(macOS 14.0, *) {
+            if type == .event { eventStore.requestFullAccessToEvents { _, _ in } }
+            else { eventStore.requestFullAccessToReminders { _, _ in } }
+        } else {
+            eventStore.requestAccess(to: type) { _, _ in }
+        }
+        lastReadError = "\(appName): click Allow in the macOS prompt, then try again"
+    } else {
+        lastReadError = "\(appName): not allowed — turn on \(appName) in System Settings → Privacy & Security → \(pane)"
+    }
+    return false
+}
+
+/// Date helpers: "Mon 7 Dec" and "14:30" in your Mac's own time zone.
+let dayFormatter: DateFormatter = { let f = DateFormatter(); f.dateFormat = "EEE d MMM"; return f }()
+let timeFormatter: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+
+/// The window both Calendar and Reminders share: from the start of today to the end of the 7th day after.
+func weekWindow() -> (start: Date, end: Date) {
+    let start = Calendar.current.startOfDay(for: Date())
+    let end = Calendar.current.date(byAdding: .day, value: 8, to: start)!
+    return (start, end)
+}
+
+/// Calendar: every event from today through the next 7 days, grouped by day.
+func readCalendar(includeText: Bool) -> PageContext? {
+    guard hasCalendarAccess(.event, appName: "Calendar") else { return nil }
+    let (start, end) = weekWindow()
+    let lastDay = Calendar.current.date(byAdding: .day, value: -1, to: end)!
+    let range = "\(dayFormatter.string(from: start)) – \(dayFormatter.string(from: lastDay))"
+    // The address changes each day, so Auto adds it again on a new day but not twice the same day.
+    var ctx = PageContext(browserName: "Calendar", title: "Calendar, \(range)", url: "app:calendar:" + dayFormatter.string(from: start), text: nil, error: nil)
+    if !includeText { return ctx }
+
+    let predicate = eventStore.predicateForEvents(withStart: start, end: end, calendars: nil)
+    let events = eventStore.events(matching: predicate).sorted { $0.startDate < $1.startDate }
+    if events.isEmpty { ctx.text = "No events from \(range)."; return ctx }
+
+    var text = "My calendar, \(range):"
+    var currentDay = ""
+    for event in events.prefix(150) {                       // cap so a busy week stays readable
+        // A multi-day event that started earlier is listed under today.
+        let day = dayFormatter.string(from: max(event.startDate, start))
+        if day != currentDay { text += "\n\n\(day)"; currentDay = day }
+        let when = event.isAllDay ? "All day" : "\(timeFormatter.string(from: event.startDate))–\(timeFormatter.string(from: event.endDate))"
+        text += "\n- \(when)  \(event.title ?? "(no title)")"
+        if let place = event.location, !place.isEmpty { text += " @ \(place)" }
+        text += "  [\(event.calendar.title)]"
+    }
+    if events.count > 150 { text += "\n…and \(events.count - 150) more events" }
+    ctx.text = text
+    return ctx
+}
+
+/// Reminders: the list selected in the Reminders sidebar, if it's one of your own lists
+/// (smart lists like "Today" or "Scheduled" return nil, so all lists are used instead).
+func remindersSelectedList() -> EKCalendar? {
+    guard AXIsProcessTrusted(),
+          let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.reminders").first,
+          let window = axWindow(AXUIElementCreateApplication(app.processIdentifier)) else { return nil }
+    // Find the sidebar (an outline) and the text of its selected row.
+    var outline: AXUIElement?
+    var visited = 0
+    func find(_ e: AXUIElement, _ depth: Int) {
+        visited += 1
+        if outline != nil || depth > 15 || visited > 3000 { return }
+        if axString(e, kAXRoleAttribute) == "AXOutline" { outline = e; return }
+        for child in axChildren(e) { find(child, depth + 1) }
+    }
+    find(window, 0)
+    guard let sidebar = outline,
+          let rows = axValue(sidebar, kAXSelectedRowsAttribute) as? [AXUIElement], let row = rows.first else { return nil }
+    let rowTexts = axTexts(in: row, limit: 50)
+    let lists = eventStore.calendars(for: .reminder)
+    return lists.first { list in rowTexts.contains(list.title) }
+}
+
+/// Reminders: open reminders that are overdue or due by the end of the next 7 days.
+/// If a list is selected on screen, its undated reminders are included too.
+func readReminders(includeText: Bool) -> PageContext? {
+    guard hasCalendarAccess(.reminder, appName: "Reminders") else { return nil }
+    let (start, end) = weekWindow()
+    let list = remindersSelectedList()
+    let scope = list.map { "“\($0.title)” list" } ?? "all lists"
+    var ctx = PageContext(browserName: "Reminders", title: "Reminders, \(scope)", url: "app:reminders:\(list?.title ?? "all"):" + dayFormatter.string(from: start), text: nil, error: nil)
+    if !includeText { return ctx }
+
+    // EventKit answers on its own schedule, so wait (at most 3 s) for the list.
+    var fetched: [EKReminder]?
+    let predicate = eventStore.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: list.map { [$0] })
+    eventStore.fetchReminders(matching: predicate) { fetched = $0 ?? [] }
+    waitBriefly(3) { fetched != nil }
+    guard let all = fetched else { ctx.error = "Reminders took too long to answer"; return ctx }
+
+    // Keep: overdue or due within the week; plus undated ones when a single list is on screen.
+    let dueDate: (EKReminder) -> Date? = { $0.dueDateComponents.flatMap { Calendar.current.date(from: $0) } }
+    let dated = all.filter { r in dueDate(r).map { $0 < end } ?? false }.sorted { dueDate($0)! < dueDate($1)! }
+    let undated = list == nil ? [] : all.filter { dueDate($0) == nil }
+    let keep = Array((dated + undated).prefix(100))
+    let lastDay = Calendar.current.date(byAdding: .day, value: -1, to: end)!
+    if keep.isEmpty { ctx.text = "No open reminders due by \(dayFormatter.string(from: lastDay)) (\(scope))."; return ctx }
+
+    var text = "My open reminders (\(scope)), overdue or due by \(dayFormatter.string(from: lastDay)):"
+    for r in keep {
+        text += "\n- [ ] \(r.title ?? "(no title)")"
+        if let due = dueDate(r) {
+            let hasTime = r.dueDateComponents?.hour != nil
+            text += " — due \(dayFormatter.string(from: due))" + (hasTime ? " \(timeFormatter.string(from: due))" : "")
+            if due < start { text += " (overdue)" }
+        }
+        if list == nil { text += "  [\(r.calendar.title)]" }
+        if let notes = r.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+            text += "\n    " + String(notes.replacingOccurrences(of: "\n", with: " ").prefix(150))
+        }
+    }
+    if dated.count + undated.count > 100 { text += "\n…and \(dated.count + undated.count - 100) more" }
+    ctx.text = text
+    return ctx
+}
+
+// Small Accessibility helpers (Accessibility = the macOS feature screen readers use to see app text).
+func axValue(_ e: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(e, attribute as CFString, &value) == .success ? value : nil
+}
+func axString(_ e: AXUIElement, _ attribute: String) -> String? { axValue(e, attribute) as? String }
+func axChildren(_ e: AXUIElement) -> [AXUIElement] { (axValue(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] }
+/// The app's front window (main → focused → first one).
+func axWindow(_ app: AXUIElement) -> AXUIElement? {
+    if let w = axValue(app, kAXMainWindowAttribute) ?? axValue(app, kAXFocusedWindowAttribute) { return (w as! AXUIElement) }
+    return (axValue(app, kAXWindowsAttribute) as? [AXUIElement])?.first
+}
+/// All the visible text pieces inside an element, top to bottom (stops after `limit` elements).
+func axTexts(in root: AXUIElement, limit: Int) -> [String] {
+    var texts: [String] = []
+    var visited = 0
+    func walk(_ e: AXUIElement, _ depth: Int) {
+        visited += 1
+        if visited > limit || depth > 100 { return }
+        if axString(e, kAXRoleAttribute) == "AXStaticText" {
+            if let v = axString(e, kAXValueAttribute), !v.trimmingCharacters(in: .whitespaces).isEmpty { texts.append(v) }
+            return
+        }
+        for child in axChildren(e) { walk(child, depth + 1) }
+    }
+    walk(root, 0)
+    return texts
+}
+
+/// Chat apps are built with web technology (Electron), which only shares its text with
+/// Accessibility after being asked to. Called when you switch to one, so the text is ready.
+func wakeChatAppAccessibility(_ app: NSRunningApplication) {
+    guard AXIsProcessTrusted() else { return }
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), "AXManualAccessibility" as CFString, kCFBooleanTrue)
+}
+
+/// Asks for the Accessibility permission (once per launch) and says why reading failed.
+func needAccessibility(for appName: String) {
+    if !askedForAccessibility {
+        askedForAccessibility = true
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)          // shows the macOS permission prompt
+    }
+    lastReadError = "\(appName): allow Accessibility for \(appName == "Notes" ? "selected text" : "reading the chat") (System Settings → Privacy & Security → Accessibility)"
+}
+
+/// ChatGPT / Claude apps: the conversation shown in the front window.
+func readChatApp(bundleID: String, appName: String, includeText: Bool) -> PageContext? {
+    guard AXIsProcessTrusted() else { needAccessibility(for: appName); return nil }
+    guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { return nil }
+    wakeChatAppAccessibility(running)
+    let axApp = AXUIElementCreateApplication(running.processIdentifier)
+    guard let window = axWindow(axApp) else { lastReadError = "\(appName): no window open"; return nil }
+    let title = axString(window, kAXTitleAttribute) ?? appName
+    var ctx = PageContext(browserName: "\(appName) app", title: title, url: "app:\(appName.lowercased()):" + title, text: nil, error: nil)
+    if !includeText { return ctx }
+
+    // Prefer the page's "main" area (the conversation), which leaves out the sidebar's chat list.
+    func conversationText() -> String {
+        var main: AXUIElement?
+        var visited = 0
+        func find(_ e: AXUIElement, _ depth: Int) {
+            visited += 1
+            if main != nil || depth > 60 || visited > 20_000 { return }
+            if axString(e, kAXSubroleAttribute) == "AXLandmarkMain" { main = e; return }
+            for child in axChildren(e) { find(child, depth + 1) }
+        }
+        find(window, 0)
+        return axTexts(in: main ?? window, limit: 50_000).joined(separator: "\n")
+    }
+    // Right after waking up, the app may still be building its text — give it a moment.
+    var text = conversationText()
+    if text.isEmpty { waitBriefly(1.5) { text = conversationText(); return !text.isEmpty } }
+    if text.isEmpty { ctx.error = "\(appName) didn't share any text yet — click into its window once, then try again" }
+    else { ctx.text = text }
+    return ctx
+}
+
+/// The text selected in Notes / ChatGPT / Claude, read through Accessibility ("" if none).
+func axSelectedText(bundleID: String) -> String {
+    guard AXIsProcessTrusted(),
+          let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { return "" }
+    let axApp = AXUIElementCreateApplication(running.processIdentifier)
+    guard let focused = axValue(axApp, kAXFocusedUIElementAttribute) else { return "" }
+    return (axString(focused as! AXUIElement, kAXSelectedTextAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 // MARK: - Main window content (toolbar + ChatGPT web view)
@@ -717,12 +1017,12 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
         }
         iconToggle(readCheckbox, "doc.text")
         iconToggle(autoCheckbox, "a.circle")
-        let readHelp = "Click to add the current Safari / Chrome / Edge page, Preview PDF or Spotify / YouTube Music song. Filled = already in the message box."
+        let readHelp = "Click to add the current Safari / Chrome / Edge page, Preview PDF, Spotify / YouTube Music song, Notes note, Calendar / Reminders week, or ChatGPT / Claude app chat. Filled = already in the message box."
         pageLabel.onChange = { [weak self] status in self?.readCheckbox.toolTip = status + "\n\n" + readHelp }
         readCheckbox.target = self
         readCheckbox.action = #selector(readCheckboxClicked)
         readCheckbox.state = .off
-        readCheckbox.toolTip = "Ticked when this page is read into the message box. Click to add the current Safari / Chrome / Edge page, Preview PDF or Spotify / YouTube Music song."
+        readCheckbox.toolTip = "Ticked when this page is read into the message box. Click to add the current Safari / Chrome / Edge page, Preview PDF, Spotify / YouTube Music song, Notes note, Calendar / Reminders week, or ChatGPT / Claude app chat."
 
         autoCheckbox.target = self
         autoCheckbox.action = #selector(autoToggled)
@@ -882,7 +1182,7 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
         guard Settings.readingEnabled else { refreshPrivacyUI(); return }
         guard let ctx = findPage(lastUsed: browserBundleID(), includeText: false) else {
             readCheckbox.state = .off
-            pageLabel.stringValue = isPermissionError ? "Needs permission — click the checkbox" : "Open a page, a PDF, or play a song"
+            pageLabel.stringValue = isPermissionError ? "Needs permission — click the checkbox" : "Open a page, PDF, note or chat, or play a song"
             pageLabel.toolTip = lastReadError
             return
         }
@@ -896,9 +1196,9 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
         // Tick the checkbox only if THIS page/song is the one already read into the message box.
         readCheckbox.state = (!ctx.url.isEmpty && ctx.url == readInURL) ? .on : .off
         pageLabel.stringValue = ctx.title.isEmpty ? ctx.url : ctx.title
-        pageLabel.toolTip = "\(ctx.browserName): \(ctx.url)"
+        pageLabel.toolTip = isAppContext(ctx.url) ? "\(ctx.browserName): \(ctx.title)" : "\(ctx.browserName): \(ctx.url)"
 
-        // Text selected in Safari / Chrome / Edge? Ask about that selection (with the page as background).
+        // Text selected in Safari / Chrome / Edge / Notes / ChatGPT / Claude? Ask about that selection (with the page as background).
         if Settings.autoContext && Settings.isAppAllowed(ctx.bundleID) {
             let selection = readSelection(bundleID: ctx.bundleID)
             if !selection.isEmpty && selection != lastSelection {
@@ -908,7 +1208,8 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
         }
 
         // Auto mode: only once per page, and never for ChatGPT itself or empty tabs.
-        let isUsefulPage = (ctx.url.hasPrefix("http") || ctx.url.hasPrefix("file:")) && !ctx.url.contains("chatgpt.com")
+        // (Notes, Calendar, Reminders and the chat apps count too: their address starts with "app:".)
+        let isUsefulPage = (ctx.url.hasPrefix("http") || ctx.url.hasPrefix("file:") || isAppContext(ctx.url)) && !ctx.url.contains("chatgpt.com")
         if Settings.autoContext && isUsefulPage && ctx.url != lastAutoURL {
             if pageLoaded { addPage(manual: false) } else { pendingAutoAdd = true }
         }
@@ -918,7 +1219,7 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
     func addPage(manual: Bool) {
         guard let ctx = findPage(lastUsed: browserBundleID(), includeText: true) else {
             readCheckbox.state = .off
-            pageLabel.stringValue = isPermissionError ? "Needs permission to read your apps" : "No page, PDF or song found"
+            pageLabel.stringValue = isPermissionError ? "Needs permission to read your apps" : (lastReadError.map { String($0.prefix(60)) } ?? "No page, PDF, note or song found")
             pageLabel.toolTip = lastReadError
             if manual { showReadFailureHelp() }
             return
@@ -935,7 +1236,10 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
         let isFile = ctx.url.hasPrefix("file:")
         let shownURL = Settings.redact ? stripLinkTokens(ctx.url) : ctx.url
         var message: String
-        if let service = ctx.musicService {
+        if isAppContext(ctx.url) {
+            // Notes, Calendar, Reminders, or a ChatGPT / Claude app conversation.
+            message = "Context from \(ctx.browserName) (\(ctx.title)):\n"
+        } else if let service = ctx.musicService {
             // A song (Spotify / YouTube Music) rather than a page to read.
             message = "What I'm listening to on \(service):\n" + (shownURL.isEmpty ? "" : "Link: \(shownURL)\n")
         } else if isFile {
@@ -949,6 +1253,11 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
             let limit = 60_000
             if text.count > limit { text = String(text.prefix(limit)) + "\n[…page text cut at \(limit) characters…]" }
             message += "\n\(text)\n"
+        } else if manual && isAppContext(ctx.url) {
+            NSSound.beep()                        // e.g. an empty or locked note; the label says why
+            pageLabel.stringValue = ctx.error ?? "Nothing to read"
+            pageLabel.toolTip = ctx.error
+            return
         } else if manual && !isFile {
             // Explain the one-time browser setting that is needed for page text.
             showJavaScriptHelp(browser: ctx.browserName, error: ctx.error ?? "")
@@ -979,7 +1288,9 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
             let isFile = ctx.url.hasPrefix("file:")
             let shownURL = Settings.redact ? stripLinkTokens(ctx.url) : ctx.url
             let source = isFile ? "file: \(URL(string: ctx.url)?.path ?? ctx.url)" : shownURL
-            message += "I'm reading \"\(ctx.title)\" in \(ctx.browserName) (\(source)).\n\n"
+            message += isAppContext(ctx.url)
+                ? "I'm looking at \"\(ctx.title)\" in \(ctx.browserName).\n\n"
+                : "I'm reading \"\(ctx.title)\" in \(ctx.browserName) (\(source)).\n\n"
         }
         // Your own selection is sent exactly as you selected it.
         message += "I selected this part:\n\"\"\"\n\(selection)\n\"\"\"\n"
@@ -1056,16 +1367,29 @@ final class ChatViewController: NSViewController, WKNavigationDelegate, WKUIDele
         let alert = NSAlert()
         if isPermissionError {
             alert.messageText = "Please allow \(appName) to read your apps"
-            alert.informativeText = "macOS is blocking it. In System Settings → Privacy & Security → Automation, turn on Safari, Google Chrome, Microsoft Edge, Preview and Spotify under \(appName).\n\n(\(lastReadError ?? ""))"
+            alert.informativeText = "macOS is blocking it. In System Settings → Privacy & Security → Automation, turn on Safari, Google Chrome, Microsoft Edge, Preview, Spotify and Notes under \(appName).\n\n(\(lastReadError ?? ""))"
             alert.addButton(withTitle: "Open Automation Settings")
             alert.addButton(withTitle: "Cancel")
             if alert.runModal() == .alertFirstButtonReturn {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!)
             }
         } else {
-            alert.messageText = "No page, PDF or song found"
-            alert.informativeText = "Please open a web page in Safari, Chrome or Edge (YouTube Music works there too), a PDF in Preview, or play something in Spotify, then try again. (Also check the app is ticked in the menu bar icon's right-click menu.)" + (lastReadError.map { "\n\n(\($0))" } ?? "")
-            alert.runModal()
+            alert.messageText = "Nothing to read found"
+            alert.informativeText = "Please open a web page in Safari, Chrome or Edge (YouTube Music works there too), a PDF in Preview, a note in Notes, Calendar or Reminders, a chat in the ChatGPT or Claude app, or play something in Spotify, then try again. (Also check the app is ticked in the menu bar icon's right-click menu.)" + (lastReadError.map { "\n\n(\($0))" } ?? "")
+            // Calendar / Reminders / Accessibility permission missing? Offer the right Settings page.
+            let error = lastReadError ?? ""
+            let pane = error.contains("→ Calendars") ? "Privacy_Calendars"
+                     : error.contains("→ Reminders") ? "Privacy_Reminders"
+                     : error.contains("→ Accessibility") ? "Privacy_Accessibility" : nil
+            if let pane = pane {
+                alert.addButton(withTitle: "Open Privacy Settings")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+                }
+            } else {
+                alert.runModal()
+            }
         }
     }
 
@@ -1346,7 +1670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         buildWindow()
         registerHotKey()
 
-        // Right-click → "Ask ChatGPT" on selected text (Safari, Chrome, Edge, Preview only — see build.sh).
+        // Right-click → "Ask ChatGPT" on selected text (Safari, Chrome, Edge, Preview, Notes, ChatGPT, Claude — see build.sh).
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
 
@@ -1358,6 +1682,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                let id = app.bundleIdentifier, knownBrowsers[id] != nil {
                 self?.lastBrowserID = id
+                // ChatGPT / Claude apps: ask them to share their text now, so it's ready when you press ⌥Space.
+                if knownBrowsers[id]?.kind == "chatapp" && Settings.readingEnabled && Settings.isAppAllowed(id) {
+                    wakeChatAppAccessibility(app)
+                }
             }
         }
         chat.browserBundleID = { [weak self] in self?.lastBrowserID ?? "com.apple.Safari" }
@@ -1582,7 +1910,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func toggleAppAllowed(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        Settings.setAppAllowed(id, !Settings.isAppAllowed(id))
+        let allowed = !Settings.isAppAllowed(id)
+        // Apply to every ID with the same name (both ChatGPT app IDs move together).
+        for (otherID, info) in knownBrowsers where info.appName == knownBrowsers[id]?.appName {
+            Settings.setAppAllowed(otherID, allowed)
+        }
     }
 
     @objc func toggleTemporaryChat() { Settings.useTemporaryChat.toggle() }
@@ -1635,7 +1967,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         reading.target = self
         reading.state = Settings.readingEnabled ? .on : .off
         menu.addItem(reading)
+        var shownNames: Set<String> = []
         for id in knownAppOrder {
+            // ChatGPT has two bundle IDs (old and new app); show it once.
+            guard let name = knownBrowsers[id]?.appName, shownNames.insert(name).inserted else { continue }
             let item = NSMenuItem(title: "    " + (knownBrowsers[id]?.appName ?? id), action: #selector(toggleAppAllowed(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = id
@@ -1659,7 +1994,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         blocked.target = self
         menu.addItem(blocked)
         if !AXIsProcessTrusted() {
-            let ax = NSMenuItem(title: "Allow Accessibility (Safari private check)…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+            let ax = NSMenuItem(title: "Allow Accessibility (Safari private check, ChatGPT & Claude apps)…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
             ax.target = self
             menu.addItem(ax)
         }
@@ -1717,6 +2052,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 // MARK: - Start the app
+
+// Testing aid: `GPTMenubar --dump-context` prints what would be read right now, then quits.
+// (Run it through `open -W --stdout <file> -a "GPT Menubar" --args --dump-context` so macOS
+// applies GPT Menubar's own permissions.) It never touches ChatGPT.
+// Add an app's bundle ID after the flag (e.g. com.apple.iCal) to read just that app.
+if let flag = CommandLine.arguments.firstIndex(of: "--dump-context") {
+    let args = CommandLine.arguments
+    let only = flag + 1 < args.count ? args[flag + 1] : nil
+    // Give EventKit / Accessibility answers a chance to arrive (permission prompts, chat apps waking up).
+    var found = only.map { readPage(bundleID: $0, includeText: true) } ?? findPage(lastUsed: nil, includeText: true)
+    if found == nil, lastReadError?.contains("click Allow") == true {
+        waitBriefly(20) { calendarAccessGranted(only == "com.apple.reminders" ? .reminder : .event) }
+        found = only.map { readPage(bundleID: $0, includeText: true) } ?? findPage(lastUsed: nil, includeText: true)
+    }
+    if let ctx = found {
+        print("APP: \(ctx.browserName)\nTITLE: \(ctx.title)\nURL: \(ctx.url)\nSHIELD: \(ctx.shield)\nERROR: \(ctx.error ?? "-")\nTEXT (\(ctx.text?.count ?? 0) chars):\n\(ctx.text?.prefix(1500) ?? "")")
+    } else {
+        print("Nothing found. \(lastReadError ?? "")")
+    }
+    exit(0)
+}
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
